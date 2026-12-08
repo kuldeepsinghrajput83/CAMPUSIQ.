@@ -168,6 +168,11 @@ AI_LLM_API_KEY = env("AI_LLM_API_KEY", "")  # empty => deterministic fallback ad
 AI_LLM_MODEL = env("AI_LLM_MODEL", "")
 AI_LLM_BASE_URL = env("AI_LLM_BASE_URL", "")
 AI_LLM_TIMEOUT = int(env("AI_LLM_TIMEOUT", "25"))
+AI_LLM_MAX_TOKENS = int(env("AI_LLM_MAX_TOKENS", "1400"))
+AI_LLM_TEMPERATURE = float(env("AI_LLM_TEMPERATURE", "0.2"))
+AI_LLM_MAX_RETRIES = int(env("AI_LLM_MAX_RETRIES", "2"))
+AI_LLM_RETRY_BACKOFF = float(env("AI_LLM_RETRY_BACKOFF", "0.5"))
+AI_OPENAI_JSON_MODE = env("AI_OPENAI_JSON_MODE", "json_schema")  # json_schema | json_object | none
 AI_ADVISOR_COOLDOWN_MINUTES = int(env("AI_ADVISOR_COOLDOWN_MINUTES", "60"))
 
 # --- Email / notifications (Phase 3B) ---

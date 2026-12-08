@@ -16,6 +16,7 @@ from placements.services import bulk_student_metrics
 from . import readiness as rd
 from . import services as ai
 from .models import AdvisorPlan
+from .openai_harness import LLMError, OpenAIConfig, request_openai_plan
 
 DEFAULTS = {"anthropic": ("https://api.anthropic.com", "claude-sonnet-5-5"), "openai": ("https://api.openai.com/v1", "gpt-4o-mini")}
 
@@ -23,10 +24,18 @@ DEFAULTS = {"anthropic": ("https://api.anthropic.com", "claude-sonnet-5-5"), "op
 def llm_config():
     provider = str(getattr(settings, "AI_LLM_PROVIDER", "anthropic")).lower()
     base, model = DEFAULTS.get(provider, DEFAULTS["openai"])
-    return {"provider": provider, "key": getattr(settings, "AI_LLM_API_KEY", "") or "",
-            "base_url": (getattr(settings, "AI_LLM_BASE_URL", "") or base).rstrip("/"),
-            "model": getattr(settings, "AI_LLM_MODEL", "") or model,
-            "timeout": int(getattr(settings, "AI_LLM_TIMEOUT", 25)), "max_tokens": int(getattr(settings, "AI_LLM_MAX_TOKENS", 1400))}
+    return {
+        "provider": provider,
+        "key": getattr(settings, "AI_LLM_API_KEY", "") or "",
+        "base_url": (getattr(settings, "AI_LLM_BASE_URL", "") or base).rstrip("/"),
+        "model": getattr(settings, "AI_LLM_MODEL", "") or model,
+        "timeout": int(getattr(settings, "AI_LLM_TIMEOUT", 25)),
+        "max_tokens": int(getattr(settings, "AI_LLM_MAX_TOKENS", 1400)),
+        "temperature": float(getattr(settings, "AI_LLM_TEMPERATURE", 0.2)),
+        "max_retries": int(getattr(settings, "AI_LLM_MAX_RETRIES", 2)),
+        "retry_backoff": float(getattr(settings, "AI_LLM_RETRY_BACKOFF", 0.0 if getattr(settings, "TESTING", False) else 0.5)),
+        "json_mode": str(getattr(settings, "AI_OPENAI_JSON_MODE", "json_schema")).lower(),
+    }
 
 
 def build_context(student):
@@ -117,10 +126,6 @@ SYSTEM = ("You are a careful academic advisor for a university student. Use ONLY
           "subject_focus (list of {subject, action}), weekly_plan (list of 4 {week, focus, tasks[]}), career (list of strings). Be specific, kind and brief.")
 
 
-class LLMError(Exception):
-    pass
-
-
 def _post(url, headers, body, timeout):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **headers}, method="POST")
     try:
@@ -134,21 +139,51 @@ def _post(url, headers, body, timeout):
         raise LLMError("bad_response")
 
 
-def call_llm(ctx, cfg=None):
+def call_llm_with_meta(ctx, cfg=None):
     cfg = cfg or llm_config()
     user = "Student facts (JSON):\n" + json.dumps(ctx, default=str)
     if cfg["provider"] == "anthropic":
         data = _post(f"{cfg['base_url']}/v1/messages", {"x-api-key": cfg["key"], "anthropic-version": "2023-06-01"},
                      {"model": cfg["model"], "max_tokens": cfg["max_tokens"], "system": SYSTEM, "messages": [{"role": "user", "content": user}]}, cfg["timeout"])
         text = "".join(b.get("text", "") for b in data.get("content", []) if isinstance(b, dict))
-    else:
-        data = _post(f"{cfg['base_url']}/chat/completions", {"Authorization": f"Bearer {cfg['key']}"},
-                     {"model": cfg["model"], "max_tokens": cfg["max_tokens"], "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}, cfg["timeout"])
-        try:
-            text = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise LLMError("bad_response")
-    return parse_plan(text)
+        return parse_plan(text), {"provider": "anthropic", "model": cfg["model"], "attempts": 1}
+
+    defaults = llm_config()
+    openai_cfg = OpenAIConfig(
+        api_key=cfg.get("key", ""),
+        base_url=str(cfg.get("base_url") or defaults["base_url"]).rstrip("/"),
+        model=str(cfg.get("model") or defaults["model"]),
+        timeout=int(cfg.get("timeout", defaults["timeout"])),
+        max_tokens=int(cfg.get("max_tokens", defaults["max_tokens"])),
+        temperature=float(cfg.get("temperature", defaults["temperature"])),
+        max_retries=int(cfg.get("max_retries", defaults["max_retries"])),
+        retry_backoff=float(cfg.get("retry_backoff", defaults["retry_backoff"])),
+        json_mode=str(cfg.get("json_mode", defaults["json_mode"])),
+    )
+    res = request_openai_plan(
+        SYSTEM,
+        user,
+        openai_cfg,
+        parser_fn=parse_plan,
+        urlopen_fn=urllib.request.urlopen,
+    )
+    meta = {
+        "provider": cfg.get("provider", "openai"),
+        "model": res.model,
+        "latency_ms": res.latency_ms,
+        "attempts": res.attempts,
+        "response_format": res.response_format,
+        "prompt_tokens": res.prompt_tokens,
+        "completion_tokens": res.completion_tokens,
+        "total_tokens": res.total_tokens,
+        "estimated_cost_usd": res.estimated_cost_usd,
+    }
+    return res.plan, meta
+
+
+def call_llm(ctx, cfg=None):
+    plan, _ = call_llm_with_meta(ctx, cfg)
+    return plan
 
 
 def _s(v, n=400):
