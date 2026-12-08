@@ -1,0 +1,85 @@
+name: campusiq
+
+x-backend: &backend
+  build:
+    context: ./backend
+    target: runtime
+  restart: unless-stopped
+  env_file: .env
+  environment: &backend-env
+    DB_ENGINE: postgres
+    DB_HOST: db
+    DB_PORT: "5432"
+    DJANGO_DEBUG: "false"
+  networks: [internal]
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-campusiq}
+      POSTGRES_USER: ${DB_USER:-campusiq}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [internal]          # not published to the host
+
+  backend:                         # Django + Gunicorn (+ WhiteNoise for /static/)
+    <<: *backend
+    environment:
+      <<: *backend-env
+      RUN_MIGRATIONS: "true"       # only this service migrates
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+  worker:                          # email outbox delivery + daily jobs (risk scan, low-attendance alerts)
+    <<: *backend
+    command: ["python", "manage.py", "run_worker"]
+    environment:
+      <<: *backend-env
+      RUN_MIGRATIONS: "false"
+    depends_on:
+      backend: {condition: service_healthy}
+
+  web:                             # Nginx: React build + reverse proxy to Django
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    depends_on:
+      backend: {condition: service_healthy}
+    networks: [internal]
+
+  backend-test:                    # docker compose --profile test run --rm backend-test
+    profiles: ["test"]
+    build:
+      context: ./backend
+      target: test
+    env_file: .env
+    environment:
+      <<: *backend-env
+      DJANGO_DEBUG: "true"         # test settings only; the runtime image always runs with DEBUG=false
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [internal]
+
+volumes:
+  pgdata:
+
+networks:
+  internal:
